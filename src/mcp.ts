@@ -40,6 +40,89 @@ function failure(err: unknown) {
   return { content: [{ type: "text" as const, text: message }], isError: true };
 }
 
+// ---------- Team calendar: published iCal/webcal links ----------
+// Only these calendar services can be fetched, so the tool can't be pointed at anything else.
+const CAL_HOSTS = /(^|\.)(icloud\.com|calendar\.google\.com|outlook\.live\.com|outlook\.office365\.com|outlook\.office\.com)$/i;
+const CAL_MAX_CHARS = 8_000_000;
+// Fields kept per event: enough for dates, titles, repeats and cancellations. Descriptions,
+// locations, attendees and alarms are dropped to keep answers small.
+const CAL_KEEP = /^(UID|SUMMARY|DTSTART|DTEND|DURATION|RRULE|EXDATE|RECURRENCE-ID|STATUS)$/;
+
+function calendarUrl(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw.trim().replace(/^webcals?:\/\//i, "https://"));
+  } catch {
+    throw new GarminError(400, "That is not a valid calendar link.");
+  }
+  url.protocol = "https:";
+  if (!CAL_HOSTS.test(url.hostname)) {
+    throw new GarminError(400, "Only iCloud, Google Calendar and Outlook calendar links are allowed.");
+  }
+  return url;
+}
+
+async function fetchCalendar(raw: string): Promise<string> {
+  let url = calendarUrl(raw);
+  for (let hop = 0; hop < 4; hop++) {
+    const res = await fetch(url.toString(), { redirect: "manual", headers: { accept: "text/calendar, */*" } });
+    if (res.status >= 300 && res.status < 400) {
+      const next = res.headers.get("location");
+      if (!next) break;
+      url = calendarUrl(new URL(next, url).toString());
+      continue;
+    }
+    if (!res.ok) throw new GarminError(res.status, `The calendar server answered ${res.status}. Is the link still shared?`);
+    const text = await res.text();
+    if (text.length > CAL_MAX_CHARS) throw new GarminError(413, "This calendar is too large.");
+    if (!text.includes("BEGIN:VCALENDAR")) throw new GarminError(422, "That link did not return a calendar.");
+    return text;
+  }
+  throw new GarminError(508, "The calendar link redirected too often.");
+}
+
+function calendarDay(value: string): string {
+  const m = value.match(/(\d{4})(\d{2})(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : "";
+}
+
+/** Keeps events starting in [from, to] (and repeating events that start before), with a few fields each. */
+export function slimCalendar(ics: string, from: string, to: string) {
+  const lines = ics.replace(/\r?\n[ \t]/g, "").split(/\r?\n/);
+  const out = ["BEGIN:VCALENDAR"];
+  let event: string[] | null = null;
+  let depth = 0;
+  let total = 0;
+  let kept = 0;
+  for (const line of lines) {
+    if (line === "BEGIN:VEVENT") {
+      event = [];
+      depth = 0;
+      continue;
+    }
+    if (line === "END:VEVENT") {
+      if (event) {
+        total++;
+        const startLine = event.find((l) => /^DTSTART[;:]/.test(l)) ?? "";
+        const start = calendarDay(startLine.slice(startLine.lastIndexOf(":") + 1));
+        const repeats = event.some((l) => l.startsWith("RRULE"));
+        if (start && start <= to && (start >= from || repeats)) {
+          out.push("BEGIN:VEVENT", ...event, "END:VEVENT");
+          kept++;
+        }
+      }
+      event = null;
+      continue;
+    }
+    if (!event) continue;
+    if (line.startsWith("BEGIN:")) depth++;
+    else if (line.startsWith("END:")) depth--;
+    else if (depth === 0 && CAL_KEEP.test(line.split(/[;:]/)[0].toUpperCase())) event.push(line.slice(0, 300));
+  }
+  out.push("END:VCALENDAR");
+  return { startDate: from, endDate: to, events: kept, eventsInCalendar: total, ics: out.join("\n") };
+}
+
 type Shape = Record<string, z.ZodType>;
 
 function buildServer(env: Env): McpServer {
@@ -144,6 +227,29 @@ function buildServer(env: Env): McpServer {
 
   tool("get_profile_settings", "Profile settings: units, time zone, height, weight, etc.", {},
     () => ["/userprofile-service/userprofile/settings"]);
+
+  server.registerTool(
+    "get_calendar",
+    {
+      description:
+        "Events from a published calendar link (iCloud, Google Calendar or Outlook; webcal:// or https://), as a slim iCal text with title, times, repeats and status. Up to 400 days at a time.",
+      inputSchema: {
+        url: z.string().min(8).max(2000).describe("The calendar's published link, webcal:// or https://"),
+        ...range,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (async (args: any) => {
+      try {
+        const span = daySpan(args.startDate, args.endDate);
+        if (!(span >= 1) || span > 400) throw new GarminError(400, "Ask for 1 to 400 days at a time.");
+        return result(slimCalendar(await fetchCalendar(args.url), args.startDate, args.endDate));
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
 
   return server;
 }
